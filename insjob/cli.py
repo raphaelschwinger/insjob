@@ -803,7 +803,7 @@ def setup(
     if not user:
         user = getpass.getuser() if yes else typer.prompt("Your login on the INS servers",
                                                           default=getpass.getuser())
-    order = [host] if host else ["amur", "ploen", "stohl", "kiel", "stein"]
+    order = [host] if host else ["amur", "ploen", "stohl", "kiel", "stein", "lena"]
     found = None
     for h in order:
         t = f"{user}@{fqdn(lab, h)}"

@@ -7,6 +7,7 @@ import pytest
 
 from insjob import devcontainer as dc
 from insjob.agent import gpu
+from insjob.agent import scheduler as sched
 from insjob.agent.docker_ops import command_string, job_script, run_args
 from insjob.agent.scheduler import Agent
 from insjob.config import dump_toml
@@ -371,6 +372,107 @@ def test_agent_full_lifecycle(tmp_path):
     assert ag.locks.claims() == {}
     kinds = [e["kind"] for e in ag.state.events()]
     assert kinds[:2] == ["queued", "starting"] and "succeeded" in kinds
+
+
+def test_agent_counts_unreadable_state_root(tmp_path):
+    ag = make_agent(tmp_path)
+    root = ag.state.root
+    assert not ag.state_root_dead() and ag.state_failures == 0
+    root.rename(root.with_name("gone"))
+    assert not ag.state_root_dead() and not ag.state_root_dead()
+    root.with_name("gone").rename(root)
+    assert not ag.state_root_dead() and ag.state_failures == 0  # a good read resets it
+    root.rename(root.with_name("gone"))
+    assert [ag.state_root_dead() for _ in range(sched.STATE_DEAD_TICKS)][-1]
+
+
+def test_agent_exits_on_dead_state_root(tmp_path, monkeypatch):
+    ag = make_agent(tmp_path, gpus=[])
+    ag.interval = 0
+    ag.storage.start = lambda: None
+    ag.start_watchdog = lambda: None
+    ag.state.root.rename(ag.state.root.with_name("gone"))
+    ticks = []
+    ag.tick = lambda: ticks.append(1)
+    monkeypatch.setattr(sched.time, "sleep", lambda s: None)
+
+    def fake_exit(code):
+        raise SystemExit(code)
+
+    monkeypatch.setattr(sched.os, "_exit", fake_exit)
+    with pytest.raises(SystemExit) as e:
+        ag.run_forever()
+    assert e.value.code == sched.EXIT_STATE_DEAD
+    assert len(ticks) == sched.STATE_DEAD_TICKS - 1
+
+
+def test_agent_loop_stalled(tmp_path):
+    ag = make_agent(tmp_path)
+    ag.heartbeat = 1000.0
+    assert not ag.loop_stalled(now=1000.0 + sched.WATCHDOG_STALL_S - 1)
+    assert ag.loop_stalled(now=1000.0 + sched.WATCHDOG_STALL_S + 1)
+
+
+@pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
+def test_watchdog_exits_when_main_loop_hangs(tmp_path, monkeypatch):
+    ag = make_agent(tmp_path)
+    monkeypatch.setattr(sched, "WATCHDOG_CHECK_S", 0.01)
+    monkeypatch.setattr(sched, "WATCHDOG_STALL_S", 0.05)
+    codes, fired = [], threading.Event()
+
+    def fake_exit(code):
+        codes.append(code)
+        fired.set()
+        raise SystemExit(code)  # ends the watchdog thread
+
+    monkeypatch.setattr(sched.os, "_exit", fake_exit)
+    t = ag.start_watchdog()  # the main loop never beats, as if stuck on a hung mount
+    assert fired.wait(5)
+    t.join(5)
+    assert codes == [sched.EXIT_STALLED]
+
+
+def fake_remote(tmp_path):
+    from types import SimpleNamespace
+
+    from insjob.remote import Remote
+    return Remote(SimpleNamespace(identity=ident(tmp_path), lab=DEFAULT_LAB))
+
+
+def test_remote_run_times_out(tmp_path, monkeypatch):
+    import subprocess
+
+    from insjob import remote as rem
+    r = fake_remote(tmp_path)
+
+    def hang(args, **kw):
+        raise subprocess.TimeoutExpired(args, kw["timeout"])
+
+    monkeypatch.setattr(rem.subprocess, "run", hang)
+    p = r.run("ploen", "true", check=False, timeout=5)
+    assert p.returncode == rem.EXIT_TIMEOUT and "timed out after 5s" in p.stderr
+    with pytest.raises(rem.RemoteError, match="timed out"):
+        r.run("ploen", "true", timeout=5)
+
+
+def test_agent_status_reports_hung_agent(tmp_path, monkeypatch):
+    import subprocess
+
+    from insjob import remote as rem
+    r = fake_remote(tmp_path)
+    seen = {}
+
+    def fake_run(host, command, *, input=None, check=True, timeout=None, **kw):
+        if command.startswith("docker inspect"):
+            return subprocess.CompletedProcess(command, 0, "running insjob/agent:x\n", "")
+        seen["timeout"] = timeout
+        return subprocess.CompletedProcess(command, rem.EXIT_TIMEOUT, "",
+                                           f"{host}: timed out after {timeout:g}s")
+
+    monkeypatch.setattr(r, "run", fake_run)
+    s = r.agent_status("lena")
+    assert s["status"] == "running" and "timed out" in s["error"]
+    assert seen["timeout"] == rem.PING_TIMEOUT_S
 
 
 def test_agents_of_two_users_share_gpus(tmp_path):

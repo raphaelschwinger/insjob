@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import threading
 import time
@@ -16,6 +17,17 @@ from . import docker_ops, gpu, notify, storage
 
 WANDB_RE = re.compile(r"https://wandb\.ai/\S+/runs/[A-Za-z0-9]+")
 INTERACTIVE = {"exec", "shell"}
+# Consecutive ticks the state root may be unreadable before the agent exits. When a host's
+# automounter restarts, the agent's bind of /datahome goes dead (every access gives EPERM)
+# and only a container restart, which binds /datahome afresh, brings it back.
+STATE_DEAD_TICKS = 3
+EXIT_STATE_DEAD = 3
+# A dead mount can also hang instead of failing: every access blocks in the kernel
+# (autofs_wait) and the check above never returns. A watchdog thread that never touches the
+# filesystem exits the agent when the main loop has not come round for this long.
+WATCHDOG_STALL_S = 600
+WATCHDOG_CHECK_S = 30
+EXIT_STALLED = 4
 
 
 def tail(path: Path, n: int = 20) -> list[str]:
@@ -70,6 +82,8 @@ class Agent:
         self.last_gpus: list[gpu.GpuInfo] = []
         self.last_host: dict = {}
         self.write_lock = threading.Lock()
+        self.state_failures = 0
+        self.heartbeat = time.monotonic()  # last time the main loop came round
         self.lab_status.add_users({str(ident.uid): ident.user}, ident.user)
 
     def log(self, msg: str) -> None:
@@ -79,13 +93,52 @@ class Agent:
     def run_forever(self) -> None:
         self.log(f"started for {self.ident.user} (uid {self.ident.uid}), policy {self.policy}")
         self.storage.start()
+        self.start_watchdog()
         while True:
             t0 = time.time()
+            self.heartbeat = time.monotonic()
+            if self.state_root_dead():
+                self.log(f"state root {self.state.root} unreadable for {self.state_failures} "
+                         "ticks (dead mount?); exiting so Docker restarts the agent")
+                os._exit(EXIT_STATE_DEAD)  # other threads must not keep the process alive
             try:
                 self.tick()
             except Exception:
                 self.log("tick failed:\n" + traceback.format_exc())
             time.sleep(max(1.0, self.interval - (time.time() - t0)))
+
+    def state_root_dead(self) -> bool:
+        """True once the state root has been unreadable for STATE_DEAD_TICKS ticks in a row."""
+        try:
+            os.stat(self.state.root)
+        except OSError as e:
+            self.state_failures += 1
+            self.log(f"cannot read state root ({self.state_failures}/{STATE_DEAD_TICKS}): {e}")
+            return self.state_failures >= STATE_DEAD_TICKS
+        self.state_failures = 0
+        return False
+
+    def loop_stalled(self, now: float | None = None) -> bool:
+        """True when the main loop has not come round for WATCHDOG_STALL_S seconds."""
+        now = time.monotonic() if now is None else now
+        return now - self.heartbeat > WATCHDOG_STALL_S
+
+    def start_watchdog(self) -> threading.Thread:
+        """Exit the process when the main loop hangs (e.g. on a dead /datahome mount), so
+        Docker restarts the agent with a fresh bind. Must not touch the filesystem itself."""
+        def watch() -> None:
+            self.heartbeat = time.monotonic()
+            while True:
+                time.sleep(WATCHDOG_CHECK_S)
+                if self.loop_stalled():
+                    stalled = time.monotonic() - self.heartbeat
+                    self.log(f"main loop stalled for {stalled:.0f}s (hung mount?); "
+                             "exiting so Docker restarts the agent")
+                    os._exit(EXIT_STALLED)  # also kills threads blocked in the kernel
+
+        t = threading.Thread(target=watch, name="insjob-watchdog", daemon=True)
+        t.start()
+        return t
 
     def tick(self) -> None:
         try:

@@ -20,6 +20,11 @@ from .config import LaptopConfig
 from .policy import fqdn
 
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", "~/.cache")).expanduser() / "insjob"
+# Agent ops only read or write a few state files. One that takes longer means the agent is
+# hung (e.g. on a dead /datahome mount), so give up instead of hanging the CLI.
+AGENT_OP_TIMEOUT_S = 60
+PING_TIMEOUT_S = 20
+EXIT_TIMEOUT = 124  # what coreutils `timeout` returns
 
 
 class RemoteError(RuntimeError):
@@ -50,10 +55,17 @@ class Remote:
 
     def run(self, host: str, command: str, *, input: str | bytes | None = None,
             check: bool = True, capture: bool = True, tty: bool = False,
-            forward_agent: bool = False) -> subprocess.CompletedProcess:
+            forward_agent: bool = False,
+            timeout: float | None = None) -> subprocess.CompletedProcess:
         args = [*self.ssh_args(host, tty=tty, forward_agent=forward_agent), command]
-        p = subprocess.run(args, input=input, capture_output=capture,
-                           text=not isinstance(input, bytes))
+        text = not isinstance(input, bytes)
+        try:
+            p = subprocess.run(args, input=input, capture_output=capture, text=text,
+                               timeout=timeout)
+        except subprocess.TimeoutExpired:
+            empty = "" if text else b""
+            p = subprocess.CompletedProcess(args, EXIT_TIMEOUT, empty,
+                                            f"{host}: timed out after {timeout:g}s")
         if check and p.returncode != 0:
             err = (p.stderr or "").strip() if capture else ""
             raise RemoteError(f"{host}: `{command[:80]}` failed ({p.returncode}) {err}")
@@ -68,12 +80,14 @@ class Remote:
         return f"docker exec {flags} {self.ident.agent_name} insjob-remote"
 
     def agent_op(self, op: str, *args: str, payload: dict | None = None,
-                 host: str | None = None) -> dict | list | None:
+                 host: str | None = None,
+                 timeout: float = AGENT_OP_TIMEOUT_S) -> dict | list | None:
         hosts = [host] if host else self.api_hosts()
         last = None
         for h in hosts:
             cmd = f"{self.docker_exec()} {op} {' '.join(shlex.quote(a) for a in args)}"
-            p = self.run(h, cmd, input=json.dumps(payload or {}), check=False)
+            p = self.run(h, cmd, input=json.dumps(payload or {}), check=False,
+                         timeout=timeout)
             if p.returncode == 0:
                 return json.loads(p.stdout or "null")
             last = (p.stderr or p.stdout).strip()
@@ -248,7 +262,7 @@ echo started
         out = {"host": host, "status": status, "image": image}
         if status == "running":
             try:
-                out["ping"] = self.agent_op("ping", host=host)
+                out["ping"] = self.agent_op("ping", host=host, timeout=PING_TIMEOUT_S)
             except RemoteError as e:
                 out["error"] = str(e)
         return out

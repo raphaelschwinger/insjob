@@ -1,6 +1,6 @@
 ---
 name: insjob
-description: Run and monitor experiments, data-processing steps, shells and notebooks on the INS GPU servers (ploen, amur, kiel, stein, stohl) from the laptop with the `job` CLI, and access server data. Use whenever the user wants to train/launch/queue an experiment, check free GPUs, look at job logs or failures, preprocess or inspect a dataset that lives on /datahome, open a notebook on a GPU, or mount project data.
+description: Run and monitor experiments, data-processing steps, shells and notebooks on the INS GPU servers (ploen, amur, kiel, stein, stohl, lena) from the laptop with the `job` CLI, and access server data. Use whenever the user wants to train/launch/queue an experiment, check free GPUs, look at job logs or failures, preprocess or inspect a dataset that lives on /datahome, open a notebook on a GPU, or mount project data.
 ---
 
 # insjob — the `job` CLI for the INS GPU servers

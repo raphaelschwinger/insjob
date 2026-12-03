@@ -20,12 +20,14 @@ DEFAULT_LAB: dict = {
         "kiel": {"fqdn": "kiel.ins.informatik.uni-kiel.de", "gpus": "4x A100 80GB"},
         "stein": {"fqdn": "stein.ins.informatik.uni-kiel.de", "gpus": "4x RTX 5090 32GB"},
         "stohl": {"fqdn": "stohl.ins.informatik.uni-kiel.de", "gpus": "2x RTX PRO 6000 96GB"},
+        # lena.ins.informatik.uni-kiel.de is not in public DNS yet, so use the address
+        "lena": {"fqdn": "134.245.235.187", "gpus": "8x RTX 2080 Ti 11GB"},
     },
     # first group whose `match` intersects the user's unix groups wins
     "groups": {
         "staff": {
             "match": ["ins"],
-            "hosts": ["ploen", "kiel", "stein", "stohl", "amur"],
+            "hosts": ["ploen", "kiel", "stein", "stohl", "amur", "lena"],
             "default_host": "ploen",
             "max_gpus_per_host": 4,
         },

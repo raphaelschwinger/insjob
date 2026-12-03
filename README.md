@@ -1,7 +1,7 @@
 # insjob — `job`
 
 Run training, data processing, shells and notebooks on the **INS GPU servers** (ploen,
-amur, kiel, stein, stohl) **from your laptop**. You don't need tmux, a server checkout or
+amur, kiel, stein, stohl, lena) **from your laptop**. You don't need tmux, a server checkout or
 "Reopen in Container" for every run.
 
 ```sh
@@ -175,6 +175,17 @@ on = ["succeeded", "failed"]
 - **Agent problems**: `job agent up`, then `job agent logs -H <host>`, then
   `job agent install -H <host>`.
 - **Stale mount after sleep**: `job mount --status`, then `job mount`.
+- **Host shows "no agent on this host yet" while `job agent status` says running**: the
+  agent lost the state root. This happens when a server's automounter restarts: the agent's
+  bind of `/datahome` goes dead and every access gives `Operation not permitted`. The agent
+  now exits after three unreadable ticks (exit code 3). Docker restarts it with a fresh
+  mount. Older agents need `job agent install -H <host>`.
+- **Agent shows "timed out" / container up but never answers**: same cause, but the dead
+  mount *hangs* instead of failing, so every access blocks in the kernel (`autofs_wait`).
+  A watchdog exits the agent when its main loop hasn't come round for 10 minutes (exit
+  code 4) and Docker restarts it. Agent ops from the CLI give up after 60 s (`ping` in
+  `job agent status` after 20 s), so `job agent up` reinstalls a hung agent instead of
+  hanging itself. Older agents: `ssh <host> docker restart insjob-agent-<you>`.
 - **Security note**: anyone in the `docker` group can inspect or enter any container on a
   host, so don't treat containers as a boundary between lab members. Keep secrets in
   `secrets.env` (mode 600), never in `.insjob.toml`.
