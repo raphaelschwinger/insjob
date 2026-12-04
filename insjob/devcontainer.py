@@ -28,6 +28,7 @@ _KEEP_WITH_VALUE = {
     "-e",
     "--env",
     "--add-host",
+    "--group-add",  # e.g. the docker GID, for a job that mounts docker.sock via [mounts]
 }
 _KEEP_FLAGS = {"--init"}
 

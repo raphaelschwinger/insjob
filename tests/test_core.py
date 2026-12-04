@@ -95,6 +95,13 @@ def test_resolve_devcontainer():
     assert s.run_args == ["--shm-size=32gb", "--ipc", "host"]  # --gpus/--name dropped
     assert s.mounts == ["type=bind,src=/datahome/alice/H2Smart,dst=/workspaces/proj/data"]
     assert s.env["ROS1_MOUNTS"] == "/st/runs/3/code:/workspaces/proj"
+
+
+def test_group_add_kept():
+    s = dc.resolve({**DC, "runArgs": ["--group-add", "6001", "--network", "x"]},
+                   devcontainer_rel=".devcontainer/devcontainer.json", repo_name="proj",
+                   host_workspace="/st/runs/3/code", local_env=ENV)
+    assert s.run_args == ["--group-add", "6001"]  # --network still dropped
     assert s.remote_user == "vscode"
     assert any("volume" in n for n in s.notes) and any(".ssh" in n for n in s.notes)
 
