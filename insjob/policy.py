@@ -51,6 +51,12 @@ DEFAULT_LAB: dict = {
     # a GPU counts as free below these
     "gpu_free": {"max_mem_used_mb": 1024, "max_util": 5},
     "paths": {"lab_dir": LAB_DIR, "lock_dir": LOCK_DIR},
+    # shown next to the servers (read-only, see cluster.py); dashboard = "" switches it off
+    "cluster": {
+        "name": "vcai-eaic-mds",
+        "dashboard": "https://compute.informatik.uni-kiel.de/grafana/public-dashboards/"
+                     "7222537b18524f549181a6bd7af6bfff",
+    },
 }
 
 

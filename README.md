@@ -13,6 +13,7 @@ job logs last -f                                     # follow the log
 job notebook                                         # Jupyter on a server GPU, opened in VS Code
 job mount                                            # project data on your laptop (read-only)
 job ui                                               # dashboard: GPUs, queue, notifications
+job cluster                                          # free GPUs and your jobs on the Slurm cluster
 ```
 
 ## How it works
@@ -120,12 +121,13 @@ extra = [
 
 | | |
 |---|---|
-| `job gpus` | GPUs on all servers and who uses them (`--json`) |
+| `job gpus` | GPUs on all servers and who uses them, plus the free GPUs of the Slurm cluster (`--json`: servers only) |
+| `job cluster [-a] [--json]` | the Slurm cluster: free GPUs per type, bookings, your running and waiting jobs. `-a`: every GPU and everyone's jobs. `--login NAME` saves your login there |
 | `job run [-g N] [-c CPUS] [-m 64g] [--min-mem GB] [-H host\|any] [--gpu-ids 1] [--wait] [--after ID] [--push] -- CMD` | queue a batch job. Without `--wait` it fails if nothing is free now. `-g 0` = CPU-only data job. `--gpu-ids` (needs `-H`) pins GPU indices on that host; the job waits for exactly those |
 | `job exec [-g 0] -- CMD` | one-off command in the container, output streamed back (heavy data inspection) |
 | `job shell [-g 0]` | interactive bash in the container on a server |
 | `job notebook [-g 1]` | Jupyter in the container plus an SSH tunnel; paste the URL into VS Code → *Select Kernel → Existing Jupyter Server* |
-| `job ls [-a] [--json]` · `job logs ID\|last [-f]` · `job stop ID` | manage jobs |
+| `job ls [-a] [--json]` · `job logs ID\|last [-f]` · `job stop ID` | manage jobs. `ls` also lists your jobs on the Slurm cluster (not with `--json`) |
 | `job pull ID` | copy the job's `/insjob-out` to `./insjob-out/ID` |
 | `job mount [name\|/server/path] [--rw]` · `job umount` · `job mount --status` | sshfs-mount data on the laptop, at `~/mnt/ins/<name>`. Claude Code is allowed to read it (`.claude/settings.local.json`) and gets a note in `CLAUDE.local.md` |
 | `job data ls [path]` · `job data pull PATH [DEST]` | browse data, or copy a small piece of it |
@@ -151,6 +153,26 @@ container on stohl (raphaelschwinger/phd's `.devcontainer/server`):
   container.
 - **Jobs**: the agents run on the servers, so jobs keep running whatever happens to the
   container.
+
+## The Slurm cluster
+
+`job gpus`, `job ls`, `job cluster` and the dashboard also show the `vcai-eaic-mds` cluster.
+This is **read-only**: insjob doesn't submit, stop or follow jobs there.
+
+- The data comes from the cluster's
+  [public Grafana dashboard](https://compute.informatik.uni-kiel.de/grafana/public-dashboards/7222537b18524f549181a6bd7af6bfff),
+  so it needs no login or token. The dashboard has job ids and owners, but no job names.
+- **Your login there** may differ from the one on the INS servers. Set it once with
+  `job cluster --login <login>` (or in `job setup`), then reopen the dashboard with `job ui`.
+- **Free** counts the GPUs a new job can get now, including the ones that scavenger jobs hold.
+  **Next free** is the latest time at which a one-GPU job can start.
+- To point it at another dashboard or switch it off, set this in `/datahome/insjob/lab.toml`
+  and re-run `job setup`. The agents read the file when they start:
+
+  ```toml
+  [cluster]
+  dashboard = ""
+  ```
 
 ## Notifications
 

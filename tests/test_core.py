@@ -5,12 +5,13 @@ import tomllib
 
 import pytest
 
+from insjob import cluster
 from insjob import devcontainer as dc
 from insjob.agent import gpu
 from insjob.agent import scheduler as sched
 from insjob.agent.docker_ops import command_string, job_script, run_args
 from insjob.agent.scheduler import Agent
-from insjob.config import dump_toml
+from insjob.config import LaptopConfig, dump_toml
 from insjob.identity import Identity, agent_port, parse_discover
 from insjob.locks import GpuLocks, LabStatus
 from insjob.policy import DEFAULT_LAB, deep_merge, size_gb, user_policy
@@ -755,3 +756,140 @@ def test_network_storage_picks_freshest():
     ]
     out = network_storage(hosts)
     assert [(n["mount"], n["via"]) for n in out] == [("/datahome", "b"), ("/home", "b")]
+
+
+# ---- slurm cluster ---------------------------------------------------------------------
+def panel(*series, ref="A"):
+    """A Grafana answer with one frame per (labels, values) pair."""
+    frames = [{"schema": {"fields": [{"name": "Time", "type": "time"},
+                                     {"name": "Value", "type": "number", "labels": lb}]},
+               "data": {"values": [[1] * len(vals), vals]}} for lb, vals in series]
+    # without data, Grafana sends one frame that has no fields
+    return {"results": {ref: {"frames": frames or [{"schema": {"fields": []},
+                                                    "data": {"values": []}}]}}}
+
+
+def gpu_series(slot, type_, state, user, busy, title="GPU 0 (95 GB)"):
+    return {"slot": slot, "node": slot.split("/")[0], "gpu": "0", "type": type_, "state": state,
+            "user": user, "title": title}, [busy]
+
+
+NEVER = 9999999999000
+CLUSTER = {
+    "free": panel(({"type": "rtx"}, [1]), ({"type": "b200"}, [0])),
+    "next_free": panel(({"type": "rtx"}, [0]), ({"type": "b200"}, [5_000_000])),
+    "next_node": panel(({"type": "rtx"}, [7_000_000])),
+    "queue_clears": panel(({}, [9_000_000])),
+    "gpus": panel(gpu_series("iris/001", "rtx", "scavenger", "bob", -6),
+                  gpu_series("iris/000", "rtx", "in use", "ali", 94.6),
+                  gpu_series("apollo/000", "b200", "in use", "bob", -4, "GPU 0 (179 GB)")),
+    "nodes": panel(({"node": "iris"}, [50.0])),
+    "running": panel(
+        ({"jobid": "7", "user": "bob", "node": "iris", "gpus": "1× rtx"}, [NEVER]),
+        ({"jobid": "8", "user": "ali", "node": "iris", "gpus": "1× rtx"}, [6_000_000])),
+    "waiting": panel(({"jobid": "9", "user": "ali", "gpus": "1× any", "reason": "held"}, [NEVER])),
+    "bookings": panel(),
+}
+LAB = {"cluster": {"name": "c", "dashboard": "https://g.example/x/public-dashboards/tok?from=now"}}
+
+
+def test_cluster_parse():
+    d = cluster.parse(CLUSTER)
+    assert [(t["type"], t["mem_gb"], t["free"], t["total"], t["scavenger"], t["next_free"],
+             t["next_node"]) for t in d["types"]] == [
+        ("b200", 179, 0, 1, 0, 5000, None), ("rtx", 95, 1, 2, 1, 0, 7000)]
+    assert [(g["slot"], g["busy"]) for g in d["gpus"]] == [
+        ("apollo/000", None), ("iris/000", 95), ("iris/001", None)]
+    assert d["nodes"] == [{"node": "iris", "cpu_alloc": 50.0}]
+    assert [(j["id"], j["ends_at"]) for j in d["running"]] == [("8", 6000), ("7", None)]
+    assert d["bookings"] == [] and d["queue_clears"] == 9000
+    assert [(j["id"], j["state"]) for j in cluster.jobs_of(d, "ali")] == [
+        ("8", "running"), ("9", "waiting")]
+
+
+def test_cluster_bookings():
+    lb = {"node": "iris", "gpus": "2× rtx", "user": "ali", "state": "upcoming"}
+    a, b = panel((lb, [1_000_000])), panel((lb, [2_000_000]), ref="B")
+    d = cluster.parse({**CLUSTER, "bookings": {"results": {**a["results"], **b["results"]}}})
+    assert d["bookings"] == [{**lb, "from": 1000, "to": 2000}]
+
+
+def test_cluster_fetch_failures(monkeypatch):
+    names = {v: k for k, v in cluster.PANELS.items()}
+    broken = set()
+
+    def query(dashboard, panel_id, timeout):
+        if names[panel_id] in broken:
+            raise OSError("down")
+        return CLUSTER[names[panel_id]]
+
+    monkeypatch.setattr(cluster, "_query", query)
+    assert "error" not in cluster.fetch(LAB)
+    broken.add("nodes")  # nice to have: the rest is still shown
+    d = cluster.fetch(LAB)
+    assert "error" not in d and d["nodes"] == [] and d["types"]
+    broken.add("running")  # without it, "you have no jobs" would be wrong
+    assert "down" in cluster.fetch(LAB)["error"]
+    broken.clear()
+    monkeypatch.setitem(CLUSTER, "gpus", panel(({"other": "labels"}, [1])))
+    assert "has changed" in cluster.fetch(LAB)["error"]
+    assert cluster.fetch({"cluster": {"dashboard": ""}}) is None
+
+
+def test_cluster_query_url(monkeypatch):
+    seen = []
+
+    def urlopen(req, timeout):
+        seen.append(req.full_url)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(cluster.urllib.request, "urlopen", urlopen)
+    with pytest.raises(OSError):
+        cluster._query(LAB["cluster"]["dashboard"], 7, 1)
+    assert seen == ["https://g.example/x/api/public/dashboards/tok/panels/7/query"]
+
+
+def test_cluster_cache_keeps_last_good_reading():
+    answers = [{"types": [1], "updated": 5}, {"error": "down"}]
+    calls = []
+
+    def read(lab):
+        calls.append(lab)
+        return answers[len(calls) - 1]
+
+    c = cluster.Cache(LAB, max_age=60, read=read)
+    assert c.get() is c.get() and len(calls) == 1
+    c.checked = float("-inf")
+    assert c.get() == {"types": [1], "updated": 5, "error": "down"}
+
+
+def test_cluster_login_saved(tmp_path):
+    f = tmp_path / "config.toml"
+    LaptopConfig(ident(tmp_path)).save(f)
+    assert LaptopConfig.load(f).cluster_login == "alice"
+    LaptopConfig(ident(tmp_path), lab=deep_merge(DEFAULT_LAB, {"cluster": {"dashboard": ""}}),
+                 cluster_user="ali").save(f)
+    cfg = LaptopConfig.load(f)
+    assert cfg.cluster_login == "ali" and cluster.settings(cfg.lab) is None
+
+
+def test_cluster_api(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from insjob.agent.api import make_app
+
+    monkeypatch.setattr(cluster, "_query", lambda d, panel_id, timeout: CLUSTER[
+        next(k for k, v in cluster.PANELS.items() if v == panel_id)])
+    c = TestClient(make_app(make_agent(tmp_path), "secret"))
+    assert c.get("/api/cluster").status_code == 401
+    d = c.get("/api/cluster?token=secret").json()
+    assert d["name"] == "vcai-eaic-mds" and len(d["running"]) == 2
+
+
+def test_until():
+    from insjob.cli import until
+
+    now = time.time()
+    assert (until(None), until(0), until(now + 330)) == ("?", "now", "in 5m")
+    assert until(now + 3 * 3600 + 330) == "in 3h05m"
+    assert until(now + 50 * 3600 + 30) == "in 2d02h"

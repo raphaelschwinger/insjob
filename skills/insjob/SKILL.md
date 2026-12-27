@@ -14,7 +14,8 @@ laptop never needs the data or a GPU. Repo settings live in `.insjob.toml`
 
 | Goal | Command |
 |---|---|
-| Who uses which GPU right now | `job gpus` (`--json` for parsing) |
+| Who uses which GPU right now | `job gpus` (`--json` for parsing, INS servers only) |
+| Free GPUs and my jobs on the `vcai-eaic-mds` Slurm cluster | `job cluster` (`-a` every GPU and everyone's jobs, `--json` for parsing: `types`, `my_jobs`). Read-only: insjob can't submit, stop or show logs there |
 | Queue a training run | `job run [-g 1] [-H ploen\|any] [--min-mem 40] [--wait] -- python src/train.py experiment=x` |
 | CPU-only data processing | `job run -g 0 -c 16 -- python scripts/preprocess.py ...` |
 | Chain steps | `job run --after <id> -- ...` (starts only if `<id>` succeeded) |

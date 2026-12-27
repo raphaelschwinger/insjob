@@ -98,6 +98,21 @@ a { color: var(--mine); }
 .bar.lg { height: 7px; }
 .bar > i.ok { background: var(--free); } .bar > i.hi { background: var(--warn); }
 .bar > i.full { background: var(--busy); }
+#cluster .sub { color: var(--muted); font-size: 12px; }
+.types { display: grid; gap: 10px; margin-bottom: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(min(190px, 100%), 1fr)); }
+.type { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+.type .n { font-size: 20px; font-weight: 600; } .type .n.some { color: var(--free); }
+.type .n small { font-size: 13px; font-weight: 400; color: var(--muted); }
+.slots { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0 6px; }
+.slot { font-size: 11.5px; padding: 1px 6px; border-radius: 4px; background: var(--chip);
+  border-left: 3px solid var(--busy); cursor: help; white-space: nowrap; }
+.slot.mine { border-color: var(--mine); color: var(--mine); font-weight: 600; }
+.slot.free, .slot.scavenger { border-color: var(--free); }
+.slot.off { border-color: var(--warn); }
+h3 { font-size: 13px; margin: 14px 0 4px; }
+details { margin-top: 12px; } summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+.warnmsg { color: var(--warn); font-size: 13px; margin-bottom: 8px; }
 #login { max-width: 420px; margin: 60px auto; }
 input { font: inherit; width: 100%; padding: 6px 8px; border-radius: 6px;
   border: 1px solid var(--line); background: var(--bg); color: var(--ink); }
@@ -119,6 +134,20 @@ input { font: inherit; width: 100%; padding: 6px 8px; border-radius: 6px;
 </div>
 <main id="app" hidden>
   <section><h2>GPUs in the lab</h2><div class="hosts" id="hosts"></div></section>
+  <section id="cluster" hidden><h2 id="cltitle">cluster</h2>
+    <div class="warnmsg" id="clerr" hidden></div>
+    <div id="clbody" hidden>
+      <div class="types" id="cltypes"></div>
+      <h3 id="clminetitle"></h3><div class="tablewrap"><table>
+        <thead><tr><th>id</th><th>state</th><th>node</th><th>gpu</th><th>partition</th>
+          <th>time</th><th></th></tr></thead><tbody id="clmine"></tbody></table></div>
+      <div id="clbookings"></div>
+      <h3>nodes</h3><div class="hosts" id="clnodes"></div>
+      <details><summary id="clallsum"></summary><div class="tablewrap"><table>
+        <thead><tr><th>id</th><th>user</th><th>state</th><th>node</th><th>gpu</th>
+          <th>partition</th><th>time</th><th></th></tr></thead>
+        <tbody id="clall"></tbody></table></div></details>
+    </div></section>
   <section><h2>storage</h2><div class="shares" id="shares"></div>
     <div class="hosts" id="disks"></div></section>
   <div class="grid2">
@@ -146,6 +175,8 @@ input { font: inherit; width: 100%; padding: 6px 8px; border-radius: 6px;
   };
   const hash = new URLSearchParams(location.hash.slice(1));
   if (hash.get("token")) { store.set("insjob-token", hash.get("token")); history.replaceState(null, "", "/"); }
+  if (hash.get("cluster")) store.set("insjob-cluster-user", hash.get("cluster"));
+  let clusterMe = hash.get("cluster") || store.get("insjob-cluster-user") || "";
   let token = store.get("insjob-token") || hash.get("token") || "";
   let me = "", sinceTs = Date.now() / 1000 - 6 * 3600, firstEvents = true, stream = null;
 
@@ -264,6 +295,68 @@ input { font: inherit; width: 100%; padding: 6px 8px; border-radius: 6px;
     }).join("");
   }
 
+  // 0 = now, null = not known
+  const until = (ts, unknown) => {
+    if (ts == null) return unknown;
+    const m = Math.floor((ts - Date.now() / 1000) / 60);
+    if (m < 1) return "now";
+    if (m >= 1440) return `in ${Math.floor(m / 1440)}d${String(Math.floor(m % 1440 / 60)).padStart(2, "0")}h`;
+    return m >= 60 ? `in ${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m` : `in ${m}m`;
+  };
+
+  function renderCluster(c) {
+    $("cluster").hidden = !c;
+    if (!c) return;
+    $("clerr").hidden = !c.error;
+    $("clbody").hidden = !c.types;
+    if (c.error) $("clerr").textContent = "can't read the cluster: " + c.error
+      + (c.types ? ` — showing the state from ${ago(c.updated)} ago` : "");
+    $("cltitle").innerHTML = `<a href="${esc(c.dashboard)}" target="_blank" rel="noopener">${esc(c.name)}</a> cluster`;
+    if (!c.types) return;
+    const user = clusterMe || me;
+    $("cltypes").innerHTML = c.types.map((t) => `<div class="type"><div>${esc(t.type)}
+      <span class="sub">${t.mem_gb ? t.mem_gb + "G" : ""}</span></div>
+      <div class="n ${t.free ? "some" : ""}">${t.free}<small> / ${t.total} free</small></div>
+      <div class="sub">next free ${until(t.next_free, "unknown")}${t.scavenger ? ` · ${t.scavenger} held by scavenger jobs` : ""}</div>
+      ${t.type.includes(".") ? "" : `<div class="sub">whole node ${until(t.next_node, "not foreseeable")}</div>`}</div>`).join("");
+    const load = Object.fromEntries(c.nodes.map((n) => [n.node, n]));
+    const pct = (v) => v == null ? "?" : Math.round(v) + "%";
+    $("clnodes").innerHTML = [...new Set(c.gpus.map((g) => g.node))].sort().map((node) => {
+      const gs = c.gpus.filter((g) => g.node === node), n = load[node] || {};
+      const groups = [...new Set(gs.map((g) => g.type))].map((type) => `<div class="sub">${esc(type)}</div>
+        <div class="slots">${gs.filter((g) => g.type === type).map((g) => {
+          const cls = g.user && g.user === user ? "mine" : ["free", "scavenger"].includes(g.state) ? g.state : g.state === "in use" ? "" : "off";
+          const full = `${g.node} GPU ${g.gpu} · ${g.type}${g.mem_gb ? ` · ${g.mem_gb} GB` : ""}\n${g.state}${g.user ? " by " + g.user : ""}${g.busy != null ? ` · ${g.busy}% busy` : ""}`;
+          return `<span class="slot ${cls}" data-full="${esc(full)}">${esc(g.user || g.state)}${g.busy != null ? ` ${g.busy}%` : ""}</span>`;
+        }).join("")}</div>`).join("");
+      return `<div class="host"><div class="hd"><b>${esc(node)}</b>
+        <span class="sub" title="share reserved by jobs">CPU ${pct(n.cpu_alloc)} · RAM ${pct(n.mem_alloc)} allocated</span></div>${groups}</div>`;
+    }).join("");
+    const row = (j, state, withUser) => {
+      const when = state === "running" ? (j.ends_at == null ? "no time limit" : "ends " + until(j.ends_at))
+        : j.starts_at == null ? "start not planned" : "starts " + until(j.starts_at);
+      return `<tr><td>${esc(j.id)}</td>${withUser ? `<td>${esc(j.user)}</td>` : ""}
+        <td><span class="st ${state === "running" ? "running" : "queued"}">${state}</span></td><td>${esc(j.node || "")}</td>
+        <td>${esc(j.gpus)}</td><td>${esc(j.partition)}</td><td>${when}</td><td class="sub">${esc(j.reason || "")}</td></tr>`;
+    };
+    const rows = (withUser, keep) => ["running", "waiting"].flatMap((s) => c[s].filter(keep).map((j) => row(j, s, withUser))).join("");
+    $("clminetitle").textContent = `jobs of ${user}`;
+    $("clmine").innerHTML = rows(false, (j) => j.user === user)
+      || `<tr><td colspan="7" class="empty">none${clusterMe && clusterMe !== me ? "" : " — different login on the cluster? <code>job cluster --login …</code>, then <code>job ui</code>"}</td></tr>`;
+    $("clallsum").textContent = `all jobs: ${c.running.length} running, ${c.waiting.length} waiting, queue clears ${until(c.queue_clears, "at an unknown time")}`;
+    $("clall").innerHTML = rows(true, () => true);
+    const day = (ts) => ts ? new Date(ts * 1000).toLocaleString([], { dateStyle: "short", timeStyle: "short" }) : "?";
+    $("clbookings").innerHTML = c.bookings.length ? `<h3>bookings</h3>` + c.bookings.map((b) =>
+      `<div class="sub">${esc(b.node)} ${esc(b.gpus)} · ${esc(b.user)} · ${day(b.from)} – ${day(b.to)} · ${esc(b.state)}</div>`).join("") : "";
+  }
+
+  async function refreshCluster() {
+    try {
+      const c = await api("/api/cluster");
+      if (!document.querySelector("[data-full]:hover") && !tipPinned) renderCluster(c);
+    } catch {}  // refresh() reports a lost connection
+  }
+
   async function refresh() {
     try {
       const d = await api("/api/overview");
@@ -309,7 +402,7 @@ input { font: inherit; width: 100%; padding: 6px 8px; border-radius: 6px;
     if (t.dataset.stop) { t.disabled = true; await api(`/api/jobs/${t.dataset.stop}/stop`, { method: "POST" }); refresh(); }
   });
   $("closelog").onclick = () => { $("log").classList.remove("open"); if (stream) stream.close(); };
-  $("save").onclick = () => { token = $("tok").value.trim(); store.set("insjob-token", token); refresh(); };
+  $("save").onclick = () => { token = $("tok").value.trim(); store.set("insjob-token", token); refresh().then(refreshCluster); };
   const nb = $("notif");
   if (!("Notification" in window) || Notification.permission === "granted") nb.hidden = true;
   nb.onclick = async () => { if (await Notification.requestPermission() === "granted") nb.hidden = true; };
@@ -334,8 +427,8 @@ input { font: inherit; width: 100%; padding: 6px 8px; border-radius: 6px;
     if (el) { tipPinned = true; showTip(el); } else if (tipPinned) hideTip();
   });
   addEventListener("scroll", () => { if (!tipPinned) tip.style.display = "none"; }, true);
-  refresh(); pollEvents();
-  setInterval(refresh, 5000); setInterval(pollEvents, 5000);
+  refresh().then(refreshCluster); pollEvents();
+  setInterval(refresh, 5000); setInterval(pollEvents, 5000); setInterval(refreshCluster, 30000);
 })();
 </script>
 </body>

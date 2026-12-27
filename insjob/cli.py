@@ -13,7 +13,9 @@ import sys
 import time
 import tomllib
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 import typer
 from rich.console import Console
@@ -21,6 +23,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from . import __version__
+from . import cluster as clustermod
 from . import devcontainer as dcmod
 from .config import CONFIG_PATH, LaptopConfig, NotSetUp, RepoConfig, git, repo_template
 from .identity import DISCOVER_SCRIPT, parse_discover
@@ -70,6 +73,18 @@ def dur(a: float | None, b: float | None) -> str:
     h, rem = divmod(s, 3600)
     m, s = divmod(rem, 60)
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def until(ts: float | None, unknown: str = "?") -> str:
+    """'in 3h05m' for a time in the future, 'now' once it is reached."""
+    if ts is None:
+        return unknown
+    m = int((ts - time.time()) / 60)
+    if m < 1:
+        return "now"
+    if m >= 1440:
+        return f"in {m // 1440}d{m % 1440 // 60:02d}h"
+    return f"in {m // 60}h{m % 60:02d}m" if m >= 60 else f"in {m}m"
 
 
 # ===================================================================================
@@ -372,7 +387,12 @@ def ls_(
 ):
     """List your jobs."""
     cfg, remote = ctx()
-    jobs = remote.agent_op("list", "--limit", str(200 if all_ else 50))
+    if as_json:
+        cl = None
+        jobs = remote.agent_op("list", "--limit", str(200 if all_ else 50))
+    else:
+        jobs, cl = with_cluster(
+            cfg, lambda: remote.agent_op("list", "--limit", str(200 if all_ else 50)))
     if not all_:
         active = [j for j in jobs if j["state"] in ("queued", "starting", "running")]
         recent = [j for j in jobs if j not in active][: min(n, 5)]
@@ -395,6 +415,10 @@ def ls_(
                   j.get("repo", ""), (j.get("sha") or "")[:7],
                   " ".join(j.get("cmd") or [])[:50], when)
     con.print(t)
+    # without a cluster login there is nothing to say, unless the INS login has jobs there
+    if cl and (cfg.cluster_user or clustermod.jobs_of(cl, cfg.cluster_login)):
+        con.print()
+        show_cluster_jobs(cl, cfg.cluster_login)
 
 
 @app.command()
@@ -484,11 +508,134 @@ def show_gpus(ov: dict, lab_view: bool = True) -> None:
                               f"[dim]{j['cmd'][:40]}[/]")
 
 
+def with_cluster(cfg: LaptopConfig, op) -> tuple:
+    """(op(), the cluster), read at the same time so that the cluster adds no waiting."""
+    with ThreadPoolExecutor(1) as pool:
+        cl = pool.submit(clustermod.fetch, cfg.lab)
+        return op(), cl.result()
+
+
+def cluster_failed(cl: dict) -> bool:
+    if cl.get("error"):
+        con.print(f"[bold]{cl['name']}[/]  [yellow]can't read the cluster:[/] "
+                  f"[dim]{escape(cl['error'][:120])}[/]")
+    return bool(cl.get("error"))
+
+
+def show_cluster(cl: dict) -> None:
+    """Free GPUs of the Slurm cluster, one line per GPU type."""
+    if cluster_failed(cl):
+        return
+    clears = until(cl["queue_clears"])
+    con.print(f"[bold]{cl['name']}[/] [dim]Slurm cluster[/]  [dim]{len(cl['running'])} jobs "
+              f"running, {len(cl['waiting'])} waiting, queue clears {clears}[/]")
+    t = Table(box=None, header_style="dim", padding=(0, 2, 0, 0))
+    t.add_column("  type")
+    t.add_column("memory", justify="right")
+    t.add_column("free", justify="right")
+    for c in ("", "next free", "whole node"):
+        t.add_column(c)
+    for g in cl["types"]:
+        mark = "[green]○[/]" if g["free"] else "[red]●[/]"
+        whole = any(x["next_node"] is not None for x in cl["types"]) and "." not in g["type"]
+        t.add_row(f"  {mark} {g['type']}", f"{g['mem_gb']}G" if g["mem_gb"] else "",
+                  f"{g['free']}/{g['total']}",
+                  f"[dim]({g['scavenger']} scavenger)[/]" if g["scavenger"] else "",
+                  until(g["next_free"], "unknown"),
+                  until(g["next_node"], "not foreseeable") if whole else "")
+    con.print(t)
+
+
+def show_cluster_jobs(cl: dict, user: str | None) -> None:
+    """The user's jobs on the cluster, or everyone's if `user` is None."""
+    if cluster_failed(cl):
+        return
+    jobs = clustermod.jobs_of(cl, user) if user else \
+        [{**j, "state": s} for s in ("running", "waiting") for j in cl[s]]
+    who = f"jobs of {user}" if user else "all jobs"
+    if not jobs:
+        con.print(f"[bold]{who} on {cl['name']}[/]  [dim]none[/]")
+        return
+    con.print(f"[bold]{who} on {cl['name']}[/]")
+    t = Table(box=None, header_style="bold dim")
+    for c in ("id", *(() if user else ("user",)), "state", "node", "gpu", "partition", "time",
+              "why"):
+        t.add_column(c)
+    for j in jobs:
+        run_ = j["state"] == "running"
+        when = ("no time limit" if j["ends_at"] is None else f"ends {until(j['ends_at'])}") \
+            if run_ else ("not planned" if j["starts_at"] is None
+                          else f"starts {until(j['starts_at'])}")
+        t.add_row(j["id"], *(() if user else (j["user"],)),
+                  f"[{'green' if run_ else 'yellow'}]{j['state']}[/]", j.get("node", ""),
+                  j["gpus"], j["partition"], when, f"[dim]{escape(j.get('reason', ''))}[/]")
+    con.print(t)
+
+
+def show_cluster_nodes(cl: dict, me: str) -> None:
+    """Every GPU of the cluster and who has it, like `job gpus` for the servers."""
+    load = {n["node"]: n for n in cl["nodes"]}
+    for node in sorted({g["node"] for g in cl["gpus"]}):
+        n = load.get(node, {})
+        parts = [f"{label} {n[k]:.0f}%" for k, label in
+                 (("cpu_alloc", "cpus allocated"), ("mem_alloc", "RAM allocated")) if k in n]
+        con.print(f"[bold]{node}[/]  [dim]{', '.join(parts)}[/]")
+        for g in (g for g in cl["gpus"] if g["node"] == node):
+            mark = "[green]○[/]" if g["state"] in ("free", "scavenger") else "[red]●[/]"
+            who = f"[bold]{g['user']}[/]" if g["user"] == me else g["user"]
+            state = "" if g["state"] == "in use" else g["state"]
+            busy = f"{g['busy']:3d}%" if g["busy"] is not None else "    "
+            con.print(f"  {mark} {g['gpu']:>2} {g['type']:16} "
+                      f"{str(g['mem_gb'] or '?') + 'G':>5} {busy}  {who} [dim]{state}[/]")
+
+
+@app.command()
+def cluster(
+    all_: bool = typer.Option(False, "-a", "--all", help="every GPU and everyone's jobs"),
+    login: str = typer.Option(None, "--login", help="save your login on the cluster"),
+    as_json: bool = typer.Option(False, "--json"),
+):
+    """Free GPUs and your jobs on the Slurm cluster (read-only)."""
+    try:
+        cfg = LaptopConfig.load()
+    except NotSetUp as e:
+        die(str(e))
+    if login:
+        cfg.cluster_user = login
+        cfg.save()
+        err.print(f"[green]saved[/] cluster login {login} in {CONFIG_PATH}")
+    cl = clustermod.fetch(cfg.lab)
+    if cl is None:
+        die("no cluster configured ([cluster] in /datahome/insjob/lab.toml)")
+    if as_json:
+        print(json.dumps({**cl, "me": cfg.cluster_login,
+                          "my_jobs": clustermod.jobs_of(cl, cfg.cluster_login)}, indent=1))
+        return
+    if cl.get("error"):
+        die(f"can't read the cluster: {escape(cl['error'])}")
+    show_cluster(cl)
+    for b in cl["bookings"]:
+        t0, t1 = (time.strftime("%a %d.%m. %H:%M", time.localtime(b[k])) if b.get(k) else "?"
+                  for k in ("from", "to"))
+        con.print(f"  [magenta]booked[/] {b['node']} {b['gpus']} {b['user']}  {t0} – {t1} "
+                  f"[dim]{b['state']}[/]")
+    con.print()
+    if all_:
+        show_cluster_nodes(cl, cfg.cluster_login)
+        con.print()
+    show_cluster_jobs(cl, None if all_ else cfg.cluster_login)
+    if not cfg.cluster_user:
+        con.print("[dim]different login on the cluster? `job cluster --login <login>`[/]")
+
+
 @app.command()
 def gpus(as_json: bool = typer.Option(False, "--json")):
-    """GPU usage on all servers, and who uses them."""
-    _, remote = ctx()
-    ov = remote.agent_op("overview")
+    """GPU usage on all servers and the cluster, and who uses them."""
+    cfg, remote = ctx()
+    if as_json:
+        ov, cl = remote.agent_op("overview"), None
+    else:
+        ov, cl = with_cluster(cfg, lambda: remote.agent_op("overview"))
     unknown = any(str(p.get("user", "")).startswith("uid ") for h in ov["hosts"]
                   for g in h.get("gpus", []) for p in g.get("procs", []))
     if unknown and remote.sync_users(ov.get("served_by")):  # names are cached lab-wide
@@ -497,6 +644,9 @@ def gpus(as_json: bool = typer.Option(False, "--json")):
         print(json.dumps(ov["hosts"], indent=1))
         return
     show_gpus(ov)
+    if cl:
+        con.print()
+        show_cluster(cl)
 
 
 @app.command()
@@ -511,7 +661,7 @@ def ui():
     remote.sync_users(h)
     token = remote.run(h, f"cat {shlex.quote(cfg.identity.state_root)}/token").stdout.strip()
     lport = remote.tunnel(h, cfg.identity.port, "ui")
-    url = f"http://127.0.0.1:{lport}/#token={token}"
+    url = f"http://127.0.0.1:{lport}/#token={token}&cluster={quote(cfg.cluster_login)}"
     con.print(f"dashboard (via {h}): {url}")
     webbrowser.open(url)
 
@@ -788,6 +938,8 @@ def setup(
     yes: bool = typer.Option(False, "-y", "--yes", help="accept defaults, no questions"),
     install: bool = typer.Option(True, "--install/--no-install", help="install the agents"),
     skill: bool = typer.Option(True, "--skill/--no-skill", help="install the Claude Code skill"),
+    cluster_user: str = typer.Option(None, "--cluster-user",
+                                     help="your login on the Slurm cluster, if you have one"),
     ssh_config: bool = typer.Option(None, "--ssh-config/--no-ssh-config",
                                     help="add short host aliases to ~/.ssh/config"),
 ):
@@ -842,8 +994,13 @@ def setup(
     if "docker" not in ident.groups:
         die("you are not in the `docker` group on the servers — ask the admin "
             "(torge.storm@informatik.uni-kiel.de) to add you, then re-run `job setup`")
+    cluster_user = cluster_user or (old.cluster_user if old else None)
+    if not cluster_user and not yes and clustermod.settings(lab):
+        cluster_user = typer.prompt(f"Your login on the {lab['cluster'].get('name', 'Slurm')} "
+                                    "cluster (empty if none)", default="",
+                                    show_default=False).strip() or None
     cfg = LaptopConfig(identity=ident, lab=lab, default_host=pol["default_host"],
-                       narrow=old.narrow if old else {})
+                       narrow=old.narrow if old else {}, cluster_user=cluster_user)
     cfg.save()
     con.print(f"[green]saved[/] {CONFIG_PATH}")
     remote = Remote(cfg)

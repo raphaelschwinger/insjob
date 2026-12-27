@@ -9,6 +9,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 
+from .. import cluster
 from .scheduler import Agent, tail
 from .views import overview
 
@@ -17,6 +18,7 @@ STATIC = Path(__file__).parent / "static"
 
 def make_app(agent: Agent, token: str) -> FastAPI:
     app = FastAPI(title="insjob", docs_url=None, redoc_url=None)
+    cluster_cache = cluster.Cache(agent.lab)
 
     def auth(request: Request) -> None:
         got = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
@@ -33,6 +35,10 @@ def make_app(agent: Agent, token: str) -> FastAPI:
         d = overview(agent.state, agent.lab_status, agent.ident, agent.policy, agent.lab)
         d["served_by"] = agent.host
         return d
+
+    @app.get("/api/cluster", dependencies=[Depends(auth)])
+    def api_cluster():
+        return cluster_cache.get()
 
     @app.get("/api/events", dependencies=[Depends(auth)])
     def api_events(since: float = 0):

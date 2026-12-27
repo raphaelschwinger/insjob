@@ -53,6 +53,11 @@ class LaptopConfig:
     lab: dict = field(default_factory=lambda: dict(DEFAULT_LAB))
     default_host: str | None = None
     narrow: dict = field(default_factory=dict)
+    cluster_user: str | None = None  # login on the Slurm cluster, if it differs
+
+    @property
+    def cluster_login(self) -> str:
+        return self.cluster_user or self.identity.user
 
     @property
     def policy(self) -> dict:
@@ -71,7 +76,8 @@ class LaptopConfig:
             d = tomllib.load(f)
         lab = deep_merge(DEFAULT_LAB, d.get("lab", {}))
         return cls(identity=Identity.from_dict(d["identity"]), lab=lab,
-                   default_host=d.get("default_host"), narrow=d.get("policy", {}))
+                   default_host=d.get("default_host"), narrow=d.get("policy", {}),
+                   cluster_user=(d.get("cluster") or {}).get("user"))
 
     def save(self, path: Path = CONFIG_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,6 +86,10 @@ class LaptopConfig:
                      "default_group": self.lab["default_group"]}}
         if self.narrow:
             d["policy"] = self.narrow
+        if self.lab["cluster"] != DEFAULT_LAB["cluster"]:
+            d["lab"]["cluster"] = self.lab["cluster"]
+        if self.cluster_user:
+            d["cluster"] = {"user": self.cluster_user}
         path.write_text("# written by `job setup`\n" + dump_toml(d))
 
 
